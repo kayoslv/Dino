@@ -4,7 +4,14 @@
 # Configurações Globais
 # ==============================================================================
 PROJECT_DIR="$(pwd)"
-TRANSPILE_DIR="$PROJECT_DIR/build/.transpiled"
+TRANSPILE_DIR=""
+KEEP_TEMP=0
+
+cleanup_transpile_dir() {
+    if [ "$KEEP_TEMP" -eq 0 ] && [ -n "$TRANSPILE_DIR" ] && [ -d "$TRANSPILE_DIR" ]; then
+        rm -rf "$TRANSPILE_DIR"
+    fi
+}
 
 # ==============================================================================
 # Funções Auxiliares
@@ -24,12 +31,16 @@ resolve_target_file() {
 # Motor de Transpilação (Dino COBOL -> GnuCOBOL)
 # ==============================================================================
 transpile_file() {
-    python3 - "$1" "$2" "$3" << 'PYEOF'
+    python3 - "$1" "$2" "$3" "$4" << 'PYEOF'
+import os
 import re
 import sys
 
 # --- Argumentos de Entrada ---
-in_path, out_path, prog_id = sys.argv[1], sys.argv[2], sys.argv[3]
+in_path = sys.argv[1]
+out_path = sys.argv[2]
+prog_id = sys.argv[3]
+project_dir = sys.argv[4] if len(sys.argv) > 4 else os.getcwd()
 
 # --- Constantes e Expressões Regulares ---
 AREA_A = (
@@ -56,30 +67,180 @@ VAR_RE = re.compile(
     re.IGNORECASE,
 )
 
+VAR_INPUT_RE = re.compile(
+    r"^(?:(?P<scope>local|link)\s+)?(?:(?P<level>\d{2})\s+)?"
+    r"(?P<name>[A-Za-z][A-Za-z0-9_-]*)\s+"
+    r"(?P<dtype>string|str|varchar|char|number|num|int|decimal|snumber|snum)\s*"
+    r"\(\s*(?P<size>\d+)\s*(?:,\s*(?P<dec>\d+)\s*)?\)\s*=\s*"
+    r"input\(\s*(?P<prompt>[\"'].*?[\"'])?\s*\)\.?$",
+    re.IGNORECASE,
+)
+
+PARAM_RE = re.compile(
+    r"^(?:(?P<out>out)\s+)?(?P<name>[A-Za-z][A-Za-z0-9_-]*)\s+"
+    r"(?P<dtype>string|str|varchar|char|number|num|int|decimal|snumber|snum)\s*"
+    r"\(\s*(?P<size>\d+)\s*(?:,\s*(?P<dec>\d+)\s*)?\)$",
+    re.IGNORECASE,
+)
+
+IMPORT_RE = re.compile(r'^import\s+"([^"]+)"\.?$', re.IGNORECASE)
+FUNC_SIG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*\(([^)]*)\)\.$")
+
 STRING_VARS = set()
+VAR_TYPES = {}
 
 
 # --- Parsers e Transformações de Sintaxe ---
+def normalize_dtype(dtype):
+    d = dtype.lower()
+    if d in ("string", "str", "varchar", "char"):
+        return "string"
+    if d in ("number", "num", "int", "decimal"):
+        return "number"
+    return "snumber"
+
+
+def build_pic(dtype, size, dec):
+    if dtype == "string":
+        return f"PIC X({size})"
+    if dtype == "number":
+        return f"PIC 9({size})V9({dec})" if dec else f"PIC 9({size})"
+    return f"PIC S9({size})V9({dec})" if dec else f"PIC S9({size})"
+
+
+def register_and_format_var(scope, level, name, dtype, size, dec, val=None):
+    norm_type = normalize_dtype(dtype)
+    VAR_TYPES[name] = {
+        "dtype": norm_type,
+        "size": size,
+        "dec": dec,
+        "raw_type": f"{dtype}({size}{f', {dec}' if dec else ''})",
+    }
+
+    if norm_type == "string":
+        STRING_VARS.add(name)
+
+    pic = build_pic(norm_type, size, dec)
+
+    if val is not None and scope != "link":
+        return scope, f"{level} {name} {pic} VALUE {val.strip()}."
+    return scope, f"{level} {name} {pic}."
+
+
 def parse_var(m):
     scope = (m.group("scope") or "working").lower()
     level = m.group("level") or "01"
     name = m.group("name").upper()
     dtype = m.group("dtype").lower()
-    size = m.group("size")
-    dec = m.group("dec")
+    size = int(m.group("size"))
+    dec = int(m.group("dec")) if m.group("dec") else 0
     val = m.group("val")
+    return register_and_format_var(scope, level, name, dtype, size, dec, val)
 
-    if dtype in ("string", "str", "varchar", "char"):
-        STRING_VARS.add(name)
-        pic = f"PIC X({size})"
-    elif dtype in ("number", "num", "int", "decimal"):
-        pic = f"PIC 9({size})V9({dec})" if dec else f"PIC 9({size})"
-    else:
-        pic = f"PIC S9({size})V9({dec})" if dec else f"PIC S9({size})"
 
-    if val is not None and scope != "link":
-        return scope, f"{level} {name} {pic} VALUE {val.strip()}."
-    return scope, f"{level} {name} {pic}."
+def parse_signature_line(line_str, expected_name):
+    m = FUNC_SIG_RE.match(line_str.strip())
+    if not m:
+        return None
+    fn_name = m.group(1)
+    if not fn_name[0].isupper():
+        print(
+            f"❌ Erro em {expected_name}.cbl: A função '{fn_name}' deve iniciar com letra maiúscula.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if fn_name != expected_name:
+        print(
+            f"❌ Erro em {expected_name}.cbl: A função '{fn_name}' deve ter o mesmo nome case-sensitive do arquivo '{expected_name}'.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    raw_params = m.group(2).strip()
+    if not raw_params:
+        return []
+
+    params = []
+    for p in raw_params.split(","):
+        pm = PARAM_RE.match(p.strip())
+        if not pm:
+            print(
+                f"❌ Erro de sintaxe no parâmetro '{p.strip()}' de {expected_name}.cbl.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        is_out = bool(pm.group("out"))
+        p_name = pm.group("name").upper()
+        dtype = normalize_dtype(pm.group("dtype"))
+        size = int(pm.group("size"))
+        dec = int(pm.group("dec")) if pm.group("dec") else 0
+        params.append(
+            {
+                "name": p_name,
+                "out": is_out,
+                "dtype": dtype,
+                "size": size,
+                "dec": dec,
+                "raw_type": f"{pm.group('dtype').lower()}({size}{f', {dec}' if dec else ''})",
+            }
+        )
+    return params
+
+
+def resolve_import_path(imp_path):
+    real_root = os.path.realpath(project_dir)
+    candidates = [
+        imp_path,
+        os.path.join(project_dir, imp_path),
+        os.path.join(os.path.dirname(os.path.abspath(in_path)), imp_path),
+    ]
+    for cand in candidates:
+        real_cand = os.path.realpath(cand)
+        if os.path.commonpath([real_root, real_cand]) != real_root:
+            continue
+        if os.path.isfile(real_cand):
+            return real_cand
+    return None
+
+
+def inspect_module_contract(imp_path):
+    resolved_path = resolve_import_path(imp_path)
+    if not resolved_path:
+        print(
+            f"❌ Erro: Módulo importado '{imp_path}' não encontrado dentro do projeto.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    mod_name = os.path.splitext(os.path.basename(resolved_path))[0]
+    if not mod_name[0].isupper():
+        print(
+            f"❌ Erro: O módulo '{imp_path}' deve iniciar com letra maiúscula (ex: {mod_name[0].upper() + mod_name[1:]}.cbl).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    with open(resolved_path, "r", encoding="utf-8") as f:
+        lines = strip_block_comments(f.readlines())
+
+    first_sig_line = next(
+        (
+            l.strip()
+            for l in lines
+            if l.strip()
+            and not l.strip().startswith("*")
+            and not IMPORT_RE.match(l.strip())
+        ),
+        "",
+    )
+    params = parse_signature_line(first_sig_line, mod_name)
+    if params is None:
+        print(
+            f"❌ Erro em {imp_path}: Assinatura obrigatória '{mod_name}(...).' não encontrada.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return mod_name, params
 
 
 def normalize_condition(cond):
@@ -95,7 +256,7 @@ def normalize_condition(cond):
     return "".join(parts).strip()
 
 
-def expand_sql_conditionals(lines):
+def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
     out = []
     block_stack = []  # Itens: ["IF", depth], ["CASE", 1] ou ["LOOP", 1]
 
@@ -220,20 +381,29 @@ def expand_sql_conditionals(lines):
         # --- 11.5 Atalho RUN <paragrafo> -> PERFORM <PARAGRAFO> ---
         m_run = re.match(r"^run\s+([A-Za-z][A-Za-z0-9_-]*)\.?$", s, re.IGNORECASE)
         if m_run:
-            stmt = f"PERFORM {m_run.group(1).upper()}"
+            raw_para = m_run.group(1)
+            para_u = raw_para.upper()
+            if para_u not in declared_paragraphs:
+                print(
+                    f"❌ Erro em {prog_name}.cbl: Parágrafo interno '{raw_para}' chamado com 'run', mas não foi declarado no arquivo.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            stmt = f"PERFORM {para_u}"
             out.append(stmt + ("\n" if block_stack else ".\n"))
             continue
 
         # --- 11.6 Entrada de dados moderna: input var | input "prompt" var | var = input("prompt") ---
         m_in_py = re.match(
-            r'^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*input\(\s*([\"\'].*?[\"\'])\s*\)\.?$',
+            r'^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*input\(\s*([\"\'].*?[\"\'])?\s*\)\.?$',
             s,
             re.IGNORECASE,
         )
         if m_in_py:
             var_u = m_in_py.group(1).upper()
             prompt = m_in_py.group(2)
-            out.append(f"DISPLAY {prompt} WITH NO ADVANCING\n")
+            if prompt:
+                out.append(f"DISPLAY {prompt} WITH NO ADVANCING\n")
             out.append(f"ACCEPT {var_u}\n")
             continue
 
@@ -259,8 +429,6 @@ def expand_sql_conditionals(lines):
             out.append(f"ACCEPT {var_u}\n")
             continue
 
-
-
         # --- 12. Atribuição direta (x = "valor" -> MOVE | x = a + b -> COMPUTE) ---
         m_assign = re.match(
             r"^(?!if\b|else\b|when\b|while\b|for\b)([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(.+?)\.?\s*$",
@@ -270,7 +438,6 @@ def expand_sql_conditionals(lines):
         if m_assign:
             target = m_assign.group(1).upper()
             expr = m_assign.group(2).strip()
-            # Tira strings e ignora hífens dentro de identificadores COBOL (ex: taxa-juros)
             no_str = re.sub(r"([\"']).*?\1", "", expr)
             if re.search(r"[\+\*/]|(?<![A-Za-z0-9_])-(?![A-Za-z0-9_])", no_str):
                 stmt = f"COMPUTE {target} = {expr}"
@@ -374,34 +541,244 @@ def format_line(text):
     return out
 
 
+def strip_block_comments(lines):
+    out = []
+    depth = 0
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        tokens = re.split(r'("[^"]*"|\'[^\']*\')', line)
+        result_parts = []
+
+        for idx, tok in enumerate(tokens):
+            if idx % 2 == 1:
+                if depth == 0:
+                    result_parts.append(tok)
+                continue
+
+            pos = 0
+            while pos < len(tok):
+                next_open = tok.find("/*", pos)
+                next_close = tok.find("*/", pos)
+
+                if next_open == -1 and next_close == -1:
+                    if depth == 0:
+                        result_parts.append(tok[pos:])
+                    break
+
+                if next_open != -1 and (next_close == -1 or next_open < next_close):
+                    if depth == 0 and pos < next_open:
+                        result_parts.append(tok[pos:next_open])
+                    depth += 1
+                    pos = next_open + 2
+                else:
+                    if depth > 0:
+                        depth -= 1
+                    pos = next_close + 2
+
+        rebuilt = "".join(result_parts).strip()
+        out.append(rebuilt + "\n" if rebuilt else "\n")
+
+    return out
+
+
+def ensure_trailing_period(lines):
+    for i in range(len(lines) - 1, -1, -1):
+        st = lines[i].strip()
+        if not st or st.startswith("*"):
+            continue
+        if not st.endswith("."):
+            lines[i] = st + ".\n"
+        break
+
+
 # --- Pipeline Principal de Transpilação ---
 def main():
     with open(in_path, "r", encoding="utf-8") as f:
         raw = f.readlines()
 
-        if prog_id == "Main":
-            code_only = [
-                l.strip() for l in raw
-                if l.strip() and not l.strip().startswith("*")
-            ]
-            has_main_para = any(l == "Main." for l in code_only)
-            has_stop_run = any(re.match(r"^stop\s+run\.?$", l, re.IGNORECASE) for l in code_only)
+    raw = strip_block_comments(raw)
 
-            if not has_main_para:
-                print("❌ Erro em Main.cbl: O parágrafo obrigatório 'Main.' (com M maiúsculo) não foi encontrado.", file=sys.stderr)
-                sys.exit(1)
-            if not has_stop_run:
-                print("❌ Erro em Main.cbl: O encerramento obrigatório 'stop run.' não foi encontrado.", file=sys.stderr)
-                sys.exit(1)
+    is_module = prog_id != "Main"
+    module_params = []
+    imported_modules = {}
 
+    # 1. Processa todos os imports do arquivo antes de validar assinatura/corpo
+    filtered_raw = []
+    for line in raw:
+        s = line.strip()
+        m_imp = IMPORT_RE.match(s)
+        if m_imp:
+            imp_path = m_imp.group(1)
+            mod_name, mod_contract = inspect_module_contract(imp_path)
+            imported_modules[mod_name] = mod_contract
+            continue
+        filtered_raw.append(line)
+
+    raw = filtered_raw
+    code_only = [
+        l.strip() for l in raw
+        if l.strip() and not l.strip().startswith("*")
+    ]
+
+    if not is_module:
+        if not any(re.match(r"^Main\s*\(\s*\)\.$", l) for l in code_only):
+            print(
+                "❌ Erro em Main.cbl: A função obrigatória 'Main().' (com M maiúsculo e parênteses) não foi encontrada.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        if not prog_id[0].isupper():
+            print(
+                f"❌ Erro: O arquivo '{prog_id}.cbl' deve iniciar com letra maiúscula.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not code_only:
+            print(
+                f"❌ Erro em {prog_id}.cbl: Arquivo de função vazio.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        module_params = parse_signature_line(code_only[0], prog_id)
+        if module_params is None:
+            print(
+                f"❌ Erro em {prog_id}.cbl: Assinatura obrigatória '{prog_id}(...).' não encontrada.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     hoisted = {"working": [], "local": [], "link": []}
     body = []
     div = None
 
-    # 1. Leitura, normalização de CALL e hoisting de variáveis
+    func_declared = False
+    in_main_block = False
+    in_func_block = False
+    func_closed = False
+    in_para_block = False
+    current_para = ""
+    para_has_body = False
+    has_stop_run = False
+    declared_paragraphs = set()
+
+    # 2. Leitura de função única, parágrafos internos, variáveis e hoisting
     for line in raw:
         s = line.strip()
+        u = s.upper()
+
+        if not s or s.startswith("*"):
+            body.append(s + "\n" if s else line)
+            continue
+
+        # Detecta assinatura de função Nome(...)
+        m_sig = FUNC_SIG_RE.match(s)
+        if m_sig:
+            fn_name = m_sig.group(1)
+            if not fn_name[0].isupper():
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Funções devem iniciar com letra maiúscula ('{fn_name[0].upper() + fn_name[1:]}()').",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if func_declared:
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Apenas uma função pública ('{prog_id}') é permitida por arquivo. Use parágrafos internos ('nome.') e 'run nome' para subdividir a lógica.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            func_declared = True
+            if not is_module:
+                if m_sig.group(2).strip():
+                    print(
+                        "❌ Erro em Main.cbl: 'Main().' não recebe parâmetros.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                body.append("MAIN.\n")
+                in_main_block = True
+            else:
+                for p in module_params:
+                    VAR_TYPES[p["name"]] = p
+                    if p["dtype"] == "string":
+                        STRING_VARS.add(p["name"])
+                    pic = build_pic(p["dtype"], p["size"], p["dec"])
+                    hoisted["link"].append(f"01 {p['name']} {pic}.\n")
+                if module_params:
+                    using_list = " ".join(p["name"] for p in module_params)
+                    body.append(f"PROCEDURE DIVISION USING {using_list}.\n")
+                else:
+                    body.append("PROCEDURE DIVISION.\n")
+                in_func_block = True
+            continue
+
+        # Fechamento de bloco com '.' isolado
+        if s == ".":
+            if in_main_block:
+                if not has_stop_run:
+                    body.append("STOP RUN.\n")
+                    has_stop_run = True
+                in_main_block = False
+                func_closed = True
+                continue
+            if in_func_block:
+                body.append("GOBACK.\n")
+                in_func_block = False
+                func_closed = True
+                continue
+            if in_para_block:
+                if not para_has_body:
+                    body.append("CONTINUE.\n")
+                in_para_block = False
+                continue
+            print(
+                f"❌ Erro em {prog_id}.cbl: Ponto '.' isolado inesperado fora de um bloco.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        # STOP RUN explícito dentro da Main
+        if not is_module and re.match(r"^stop\s+run\.?$", s, re.IGNORECASE):
+            body.append("STOP RUN.\n")
+            has_stop_run = True
+            continue
+
+        # Cabeçalho de parágrafo interno: nomeparagrafo.
+        if (
+            re.match(r"^[A-Za-z][A-Za-z0-9_-]*\.$", s)
+            and not any(u.startswith(k) for k in AREA_A)
+            and not u.startswith(("END-", "EXIT", "STOP", "GOBACK", "CONTINUE"))
+        ):
+            if s[0].isupper():
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Parágrafos internos devem iniciar com letra minúscula ('{s[0].lower() + s[1:]}'), e funções usam parênteses ('{s[:-1]}().').",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if in_main_block or in_func_block:
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Feche o bloco '{prog_id}().' com '.' isolado antes de declarar o parágrafo '{s}'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if in_para_block:
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Feche o parágrafo '{current_para}.' com '.' isolado antes de declarar '{s}'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            para_raw = s[:-1]
+            para_u = para_raw.upper()
+            declared_paragraphs.add(para_u)
+            in_para_block = True
+            current_para = para_raw
+            para_has_body = False
+            body.append(f"{para_u}.\n")
+            continue
+
         s = re.sub(
             r"\bCALL\s+([\"'])([A-Za-z0-9_-]+)\1",
             lambda m: f"CALL {m.group(1)}{m.group(2).upper()}{m.group(1)}",
@@ -410,16 +787,36 @@ def main():
         )
         u = s.upper()
 
-        if not s.startswith("*"):
-            if u.startswith("IDENTIFICATION DIVISION"):
-                div = "ID"
-            elif u.startswith("ENVIRONMENT DIVISION"):
-                div = "ENV"
-            elif u.startswith("DATA DIVISION"):
-                div = "DATA"
-            elif u.startswith("PROCEDURE DIVISION"):
-                div = "PROC"
+        if u.startswith("IDENTIFICATION DIVISION"):
+            div = "ID"
+        elif u.startswith("ENVIRONMENT DIVISION"):
+            div = "ENV"
+        elif u.startswith("DATA DIVISION"):
+            div = "DATA"
+        elif u.startswith("PROCEDURE DIVISION"):
+            div = "PROC"
 
+        # Declaração combinada com input: nome varchar(20) = input("Prompt: ")
+        m_var_in = VAR_INPUT_RE.match(s)
+        if m_var_in:
+            scope = (m_var_in.group("scope") or "working").lower()
+            level = m_var_in.group("level") or "01"
+            name = m_var_in.group("name").upper()
+            dtype = m_var_in.group("dtype").lower()
+            size = int(m_var_in.group("size"))
+            dec = int(m_var_in.group("dec")) if m_var_in.group("dec") else 0
+            prompt = m_var_in.group("prompt")
+
+            scope, decl = register_and_format_var(scope, level, name, dtype, size, dec)
+            hoisted[scope].append(decl + "\n")
+            if prompt:
+                body.append(f"DISPLAY {prompt} WITH NO ADVANCING\n")
+            body.append(f"ACCEPT {name}\n")
+            if in_para_block:
+                para_has_body = True
+            continue
+
+        # Declaração de variável padrão
         m = VAR_RE.match(s)
         if m:
             scope, decl = parse_var(m)
@@ -427,12 +824,141 @@ def main():
                 body.append(decl + "\n")
             else:
                 hoisted[scope].append(decl + "\n")
-        else:
-            body.append(s + "\n" if line.strip() else line)
+            continue
 
-    body = expand_sql_conditionals(body)
+        if in_para_block:
+            para_has_body = True
+        body.append(s + "\n")
 
-    # 2. Injeção automática da PROCEDURE DIVISION
+    if in_para_block:
+        print(
+            f"❌ Erro em {prog_id}.cbl: Feche o parágrafo '{current_para}.' com '.' isolado.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if is_module and not func_closed:
+        print(
+            f"❌ Erro em {prog_id}.cbl: Feche o bloco '{prog_id}().' com '.' isolado.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not is_module and not has_stop_run:
+        body.append("STOP RUN.\n")
+
+    body = expand_sql_conditionals(body, prog_id, declared_paragraphs)
+
+    # Blindagem de imutabilidade dentro de módulos (proíbe alterar parâmetros sem 'out')
+    if is_module and module_params:
+        readonly_vars = {p["name"] for p in module_params if not p["out"]}
+        for b_line in body:
+            st = b_line.strip()
+            if st.startswith("*"):
+                continue
+            m_mut = re.match(
+                r"^(?:MOVE\s+.+?\s+TO|COMPUTE|ADD\s+.+?\s+TO|SUBTRACT\s+.+?\s+FROM|ACCEPT)\s+([A-Z0-9_-]+)",
+                st,
+                re.IGNORECASE,
+            )
+            if m_mut and m_mut.group(1).upper() in readonly_vars:
+                v_err = m_mut.group(1).lower()
+                print(
+                    f"❌ Erro de Imutabilidade em {prog_id}.cbl: O parâmetro '{v_err}' é somente leitura. Use 'out' na assinatura para alterá-lo.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+    # Validação e expansão de chamadas de funções externas NomeFuncao(...)
+    validated_body = []
+    open_blocks = 0
+
+    for b_line in body:
+        st = b_line.strip()
+        up = st.upper()
+
+        if not st.startswith("*"):
+            if re.match(r"^(?:IF\b|EVALUATE\b|PERFORM\s+(?:VARYING\b|UNTIL\b|[A-Z0-9_-]+\s+TIMES\b))", up):
+                open_blocks += 1
+            elif up in ("END-IF", "END-EVALUATE", "END-PERFORM"):
+                open_blocks = max(0, open_blocks - 1)
+
+        stmt_end = "" if open_blocks > 0 else "."
+
+        m_call = re.match(r"^([A-Za-z][A-Za-z0-9_-]*)\s*\(([^)]*)\)\.?$", st)
+        if m_call:
+            fn_called = m_call.group(1)
+
+            if fn_called[0].islower():
+                if fn_called.upper() in declared_paragraphs:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: Use 'run {fn_called}' para executar o parágrafo interno (parênteses '()' são exclusivos de funções importadas em maiúsculo).",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: Funções externas devem iniciar com letra maiúscula ('{fn_called[0].upper() + fn_called[1:]}()').",
+                        file=sys.stderr,
+                    )
+                sys.exit(1)
+
+            if fn_called not in imported_modules:
+                print(
+                    f"❌ Erro em {prog_id}.cbl: Função '{fn_called}' chamada sem 'import \".../{fn_called}.cbl\"'.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            expected_params = imported_modules[fn_called]
+            raw_args = [a.strip() for a in m_call.group(2).split(",") if a.strip()]
+
+            if len(raw_args) != len(expected_params):
+                print(
+                    f"❌ Erro em {fn_called}(): esperados {len(expected_params)} argumentos, mas recebidos {len(raw_args)}.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            using_parts = []
+            for idx, (arg, param) in enumerate(zip(raw_args, expected_params), start=1):
+                arg_u = arg.upper()
+                is_var = re.match(r"^[A-Z][A-Z0-9_-]*$", arg_u) and arg_u in VAR_TYPES
+
+                if param["out"] and not is_var:
+                    print(
+                        f"❌ Erro em {fn_called}(): argumento {idx} ('out {param['name'].lower()}') exige uma variável mutável.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                if is_var:
+                    v_info = VAR_TYPES[arg_u]
+                    if (
+                        v_info["dtype"] != param["dtype"]
+                        or v_info["size"] != param["size"]
+                        or v_info["dec"] != param["dec"]
+                    ):
+                        print(
+                            f"❌ Erro de Tipo/Tamanho em {fn_called}(): argumento {idx} ('{arg}') é {v_info['raw_type']}, mas esperado {param['raw_type']}.",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+
+                mode = "BY REFERENCE" if param["out"] else "BY CONTENT"
+                using_parts.append(f"{mode} {arg_u if is_var else arg}")
+
+            if using_parts:
+                validated_body.append(
+                    f'CALL "{fn_called.upper()}" USING {" ".join(using_parts)}{stmt_end}\n'
+                )
+            else:
+                validated_body.append(f'CALL "{fn_called.upper()}"{stmt_end}\n')
+            continue
+
+        validated_body.append(b_line)
+    body = validated_body
+
+    # 3. Injeção automática da PROCEDURE DIVISION
     has_proc = any(
         not l.strip().startswith("*") and "PROCEDURE DIVISION" in l.upper()
         for l in body
@@ -464,7 +990,22 @@ def main():
             new_body.append("PROCEDURE DIVISION.\n")
         body = new_body
 
-    # 3. Injeção automática da DATA DIVISION e suas seções
+    # Garante ponto final antes de transições de parágrafo e no fim do programa
+    normalized_proc = []
+    for l in body:
+        st = l.strip()
+        up = st.upper()
+        if (
+            re.match(r"^[A-Z0-9_-]+\.$", up)
+            and not any(up.startswith(k) for k in AREA_A)
+            and not up.startswith(("END-", "EXIT", "STOP", "GOBACK", "CONTINUE"))
+        ):
+            ensure_trailing_period(normalized_proc)
+        normalized_proc.append(l)
+    ensure_trailing_period(normalized_proc)
+    body = normalized_proc
+
+    # 4. Injeção automática da DATA DIVISION e suas seções
     if any(hoisted.values()):
         has_data = any(
             not l.strip().startswith("*") and l.strip().upper().startswith("DATA DIVISION")
@@ -513,7 +1054,7 @@ def main():
                 )
                 body = body[:p_idx] + [sec + "\n"] + hoisted[key] + body[p_idx:]
 
-    # 4. Injeção automática da IDENTIFICATION DIVISION
+    # 5. Injeção automática da IDENTIFICATION DIVISION
     has_id = any(
         not l.strip().startswith("*") and "IDENTIFICATION DIVISION" in l.upper()
         for l in body
@@ -524,7 +1065,7 @@ def main():
             f"PROGRAM-ID. {prog_id.upper()}.\n",
         ] + body
 
-    # 5. Formatação final e gravação do arquivo transpilado
+    # 6. Formatação final e gravação do arquivo transpilado
     final_lines = []
     for line in body:
         final_lines.extend(format_line(line))
@@ -552,9 +1093,9 @@ cmd_init() {
 msg varchar(60) = "Dino COBOL com Auto-TRIM!"
 idade number(3) = 25
 
-Main.
+Main().
     DISPLAY "${msg} | Idade: ${idade}"
-    STOP RUN.
+.
 EOC
         echo "✅ Criado: Main.cbl"
     fi
@@ -563,8 +1104,17 @@ EOC
 }
 
 cmd_build() {
+    local target_arg=""
+    for arg in "$@"; do
+        if [ "$arg" = "--keep" ]; then
+            KEEP_TEMP=1
+        elif [ -z "$target_arg" ]; then
+            target_arg="$arg"
+        fi
+    done
+
     local target_file
-    target_file="$(resolve_target_file "$1")" || exit 1
+    target_file="$(resolve_target_file "$target_arg")" || exit 1
 
     if [ ! -f "$target_file" ]; then
         echo "❌ Erro: Arquivo '$target_file' não encontrado."
@@ -578,26 +1128,55 @@ cmd_build() {
     bin_name="${main_base%.cbl}"
     output_bin="$PROJECT_DIR/build/$bin_name"
 
+    mkdir -p "$PROJECT_DIR/build"
+    rm -rf "$PROJECT_DIR/build/.transpiled"
+
+    TRANSPILE_DIR="$(mktemp -d "$PROJECT_DIR/build/.dino_tmp.XXXXXX")"
+    trap cleanup_transpile_dir EXIT INT TERM
+
     echo "🦖 Transpilando '$main_base' -> build/$bin_name"
-    mkdir -p "$TRANSPILE_DIR/src"
-    transpile_file "$target_file" "$TRANSPILE_DIR/$main_base" "$bin_name" || exit 1
+    transpile_file "$target_file" "$TRANSPILE_DIR/$main_base" "$bin_name" "$PROJECT_DIR" || exit 1
 
     local SRC_FILES=()
+    local SEEN_MODS=()
+    local rel_path
     local base
-    shopt -s nullglob
-    for f in "$PROJECT_DIR"/src/*.cbl; do
+    local mod_id
+    local seen
+
+    while IFS= read -r -d '' f; do
         if [ ! -s "$f" ] || ! grep -q "[^[:space:]]" "$f"; then
-            echo "⚠️  Ignorando arquivo vazio: $(basename "$f")"
+            echo "⚠️  Ignorando arquivo vazio: ${f#$PROJECT_DIR/}"
             continue
         fi
+
+        rel_path="${f#$PROJECT_DIR/}"
         base="$(basename "$f")"
-        transpile_file "$f" "$TRANSPILE_DIR/src/$base" "${base%.cbl}" || exit 1
-        SRC_FILES+=("$TRANSPILE_DIR/src/$base")
-    done
-    shopt -u nullglob
+        mod_id="${base%.cbl}"
+
+        for seen in "${SEEN_MODS[@]}"; do
+            if [ "${seen,,}" = "${mod_id,,}" ]; then
+                echo "❌ Erro: Módulo duplicado '$mod_id' encontrado em '$rel_path'. Os nomes dos arquivos de função devem ser únicos no projeto." >&2
+                exit 1
+            fi
+        done
+        SEEN_MODS+=("$mod_id")
+
+        mkdir -p "$TRANSPILE_DIR/$(dirname "$rel_path")"
+        transpile_file "$f" "$TRANSPILE_DIR/$rel_path" "$mod_id" "$PROJECT_DIR" || exit 1
+        SRC_FILES+=("$TRANSPILE_DIR/$rel_path")
+    done < <(
+        find "$PROJECT_DIR" \
+            \( -path "$PROJECT_DIR/build" -o -path "*/.*" \) -prune -o \
+            -type f -name "*.cbl" ! -path "$PROJECT_DIR/Main.cbl" -print0
+    )
 
     echo "⚙️  Compilando com GnuCOBOL (cobc)..."
-    if cobc -x -fstatic-call "$TRANSPILE_DIR/$main_base" "${SRC_FILES[@]}" -o "$output_bin"; then
+    if cobc -x -fstatic-call "$TRANSPILE_DIR/$main_base" "${SRC_FILES[@]}" -o "$TRANSPILE_DIR/$bin_name"; then
+        mv -f "$TRANSPILE_DIR/$bin_name" "$output_bin"
+        if [ "$KEEP_TEMP" -eq 1 ]; then
+            echo "📁 Cache mantido em: ${TRANSPILE_DIR#$PROJECT_DIR/}"
+        fi
         echo "✅ Build concluído: build/$bin_name"
     else
         echo "❌ Falha na compilação do GnuCOBOL."
@@ -632,7 +1211,7 @@ cmd_run() {
 # ==============================================================================
 case "$1" in
     init)  cmd_init ;;
-    build) cmd_build "$2" ;;
+    build) shift; cmd_build "$@" ;;
     run)   cmd_run "$2" ;;
-    *)     echo "🦖 Dino COBOL CLI | Uso: dino <init|build|run> [arquivo.cbl]" && exit 1 ;;
+    *)     echo "🦖 Dino COBOL CLI | Uso: dino <init|build|run> [--keep]" && exit 1 ;;
 esac

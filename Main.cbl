@@ -1,16 +1,10 @@
-Main.
-       nome varchar(20)
-       idade number(3)
-       display "====================="
-       run formulario
-       run imprimirResultado
-stop run.
+import "src/Print.cbl"
 
-formulario.
-       nome = input("Informe seu nome: ")
-       idade = input("Informe sua idade: ")
+Main().
+       Print() /* aqui nois chama a função!!!!*/
+       run calcular /* aqui nois chama o paragrafo interno */
 .
 
-imprimirResultado.
-       display "nome ${nome}, idade ${idade}"
+calcular.
+       display "skibidi"
 .
