@@ -243,7 +243,8 @@ exibir_resumo.
 .
 ```
 
-´´´dino cobol
+### `Main.cbl`
+```cobol
 Main.
     *> 1 variavel de cada tipo construido
     nome varchar(30)
