@@ -242,4 +242,79 @@ exibir_resumo.
     display "Usuario: \({nome} \vert{} Idade:\){idade} anos"
 .
 ```
+
+´´´dino cobol
+Main.
+    *> 1 variavel de cada tipo construido
+    nome varchar(30)
+    idade number(3)
+    salario number(6, 2)
+    saldo_extra snumber(5, 2) = -120.50
+
+    *> Variaveis auxiliares de controle
+    i number(2) = 1
+    contador number(2) = 1
+    total_bonus number(6, 2) = 0
+
+    run ler_dados
+    run avaliar_perfil
+    run rodar_lacos
+    run exibir_resumo
+stop run.
+
+ler_dados.
+    nome = input("Digite seu nome: ")
+    idade = input("Digite sua idade: ")
+    salario = input("Digite seu salario (ex: 3500.50): ")
+.
+
+avaliar_perfil.
+    *> Condicional IF / ELSE IF / ELSE estilo SQL
+    if idade >= 18 && salario >= 3000.00 then
+        display "Status: ${nome} aprovado para linha VIP!"
+    else if idade >= 18 then
+        display "Status: ${nome} aprovado para conta padrao."
+    else
+        display "Status: Menor de idade (${idade} anos)."
+    end
+
+    *> Condicional CASE / WHEN estilo SQL
+    case
+        when salario >= 7000.00 then
+            display "Faixa Salarial: Senior"
+        when salario >= 3000.00 then
+            display "Faixa Salarial: Pleno"
+        else
+            display "Faixa Salarial: Junior"
+    end
+.
+
+rodar_lacos.
+    *> 1. Loop FOR estilo C/JS
+    for (i = 1; i <= 3; i++)
+        total_bonus += 100.00
+        display "Ciclo FOR #${i} | Bonus acumulado: R$ ${total_bonus}"
+    end
+
+    *> 2. Loop WHILE direto
+    while contador <= 2 do
+        display "Verificacao WHILE #${contador}"
+        contador++
+    end
+
+    *> 3. Loop REPEAT fixo
+    repeat 2 times
+        display ">> Auditoria concluida!"
+    end
+.
+
+exibir_resumo.
+    salario = salario + total_bonus
+    display "----------------------------------------"
+    display "Resumo Final -> Dev: ${nome} | Idade: ${idade}"
+    display "Salario + Bonus: R$ ${salario} | Ajuste (snumber): R$ ${saldo_extra}"
+    display "----------------------------------------"
+.
+
+´´´
 EOF
