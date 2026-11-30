@@ -90,6 +90,21 @@ FUNC_SIG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*\((.*)\)\.$")
 STRING_VARS = set()
 VAR_TYPES = {}
 
+FILE_CONN_RE = re.compile(
+    r"^(?P<name>[A-Za-z][A-Za-z0-9_-]*)\s+"
+    r"(?P<dtype>string|str|varchar|char)\s*\(\s*(?P<size>\d+)\s*\)\s*=\s*"
+    r"file\(\s*(?P<quote>[\"'])(?P<path>[^\"']+)(?P=quote)\s*\)\.?$",
+    re.IGNORECASE,
+)
+
+FILE_FIELD_RE = re.compile(
+    r"^(?:(?P<level>\d{2})\s+)?"
+    r"(?P<name>[A-Za-z][A-Za-z0-9_-]*)\s+"
+    r"(?P<dtype>string|str|varchar|char|number|num|int|decimal|snumber|snum)\s*"
+    r"\(\s*(?P<size>\d+)\s*(?:,\s*(?P<dec>\d+)\s*)?\)\.?$",
+    re.IGNORECASE,
+)
+
 
 # --- Parsers e Transformações de Sintaxe ---
 def normalize_dtype(dtype):
@@ -257,14 +272,25 @@ def normalize_condition(cond):
     return "".join(parts).strip()
 
 
-def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
+def expand_sql_conditionals(lines, prog_name, declared_paragraphs, declared_files):
     out = []
-    block_stack = []  # Itens: ["IF", depth], ["CASE", 1] ou ["LOOP", 1]
+    block_stack = []  # Itens: ["IF", depth], ["CASE", 1], ["LOOP", 1] ou ["READ_LOOP", 1]
+    opened_files = []
+    closed_files = set()
 
     for raw_line in lines:
         s = raw_line.strip()
         if not s or s.startswith("*"):
             out.append(raw_line)
+            continue
+
+        # --- Fechamento automático dos arquivos abertos antes de STOP RUN / GOBACK ---
+        if re.match(r"^(?:STOP\s+RUN|GOBACK)\.?$", s, re.IGNORECASE):
+            for f_u in opened_files:
+                if f_u not in closed_files:
+                    out.append(f"CLOSE {f_u}.\n")
+                    closed_files.add(f_u)
+            out.append(s + ("\n" if s.endswith(".") else ".\n"))
             continue
 
         # --- 1. IF <cond> THEN ---
@@ -329,7 +355,28 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
             )
             continue
 
-        # --- 7. WHILE <cond> DO ---
+        # --- 7. WHILE READ <arquivo> DO e WHILE <cond> DO ---
+        m_while_read = re.match(
+            r"^while\s+read\s+([A-Za-z][A-Za-z0-9_-]*)\s+do\.?$", s, re.IGNORECASE
+        )
+        if m_while_read:
+            raw_file = m_while_read.group(1)
+            file_u = raw_file.upper()
+            if file_u not in declared_files:
+                print(
+                    f"❌ Erro em {prog_name}.cbl: Arquivo '{raw_file}' não foi declarado.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            block_stack.append(["READ_LOOP", 1])
+            out.append(f"MOVE 0 TO DINO_EOF_{file_u}\n")
+            out.append(f"PERFORM UNTIL DINO_EOF_{file_u} = 1\n")
+            out.append(f"READ {file_u}\n")
+            out.append("AT END\n")
+            out.append(f"MOVE 1 TO DINO_EOF_{file_u}\n")
+            out.append("NOT AT END\n")
+            continue
+
         m_while = re.match(r"^while\s+(.+?)\s+do\.?$", s, re.IGNORECASE)
         if m_while:
             block_stack.append(["LOOP", 1])
@@ -351,7 +398,7 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
             out.append("EXIT PERFORM CYCLE\n")
             continue
 
-        # --- 10. END (fecha IF, CASE ou LOOP na ordem exata da pilha!) ---
+        # --- 10. END (fecha IF, CASE, LOOP ou READ_LOOP na ordem exata da pilha!) ---
         if re.match(r"^end(?:\s+if|\s+case|\s+for|\s+while|\s+loop)?\.?$", s, re.IGNORECASE) and block_stack:
             b_type, depth = block_stack.pop()
             if b_type == "IF":
@@ -361,6 +408,9 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
                 out.append("END-EVALUATE\n")
             elif b_type == "LOOP":
                 out.append("END-PERFORM\n")
+            elif b_type == "READ_LOOP":
+                out.append("END-READ\n")
+                out.append("END-PERFORM" + ("\n" if block_stack else ".\n"))
             continue
 
         # --- 11. Operadores rápidos (x++, x--, x += val, x -= val) ---
@@ -379,11 +429,13 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
             out.append(stmt + ("\n" if block_stack else ".\n"))
             continue
 
-        # --- 11.5 Atalho RUN <paragrafo> -> PERFORM <PARAGRAFO> ---
+        # --- 11.5 Atalho RUN <paragrafo | arquivo> ---
         m_run = re.match(r"^run\s+([A-Za-z][A-Za-z0-9_-]*)\.?$", s, re.IGNORECASE)
         if m_run:
             raw_para = m_run.group(1)
             para_u = raw_para.upper()
+            if para_u in declared_files:
+                continue
             if para_u not in declared_paragraphs:
                 print(
                     f"❌ Erro em {prog_name}.cbl: Parágrafo interno '{raw_para}' chamado com 'run', mas não foi declarado no arquivo.",
@@ -394,7 +446,69 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
             out.append(stmt + ("\n" if block_stack else ".\n"))
             continue
 
-        # --- 11.6 Entrada de dados moderna: input var | input "prompt" var | var = input("prompt") ---
+        # --- 11.6 Ciclo de vida de arquivos: open, write, rewrite, close ---
+        m_open = re.match(
+            r"^open\s+(input|output|extend|io|i-o)\s+([A-Za-z][A-Za-z0-9_-]*)\.?$",
+            s,
+            re.IGNORECASE,
+        )
+        if m_open:
+            raw_mode = m_open.group(1).lower()
+            raw_file = m_open.group(2)
+            file_u = raw_file.upper()
+            if file_u not in declared_files:
+                print(
+                    f"❌ Erro em {prog_name}.cbl: Arquivo '{raw_file}' não foi declarado.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            cobol_mode = "I-O" if raw_mode in ("io", "i-o") else raw_mode.upper()
+            if file_u not in opened_files:
+                opened_files.append(file_u)
+            closed_files.discard(file_u)
+            stmt = f"OPEN {cobol_mode} {file_u}"
+            out.append(stmt + ("\n" if block_stack else ".\n"))
+            continue
+
+        m_write = re.match(
+            r"^(write|rewrite)\s+([A-Za-z][A-Za-z0-9_-]*)\.?$",
+            s,
+            re.IGNORECASE,
+        )
+        if m_write:
+            op_u = m_write.group(1).upper()
+            raw_file = m_write.group(2)
+            file_u = raw_file.upper()
+            if file_u not in declared_files:
+                print(
+                    f"❌ Erro em {prog_name}.cbl: Arquivo '{raw_file}' não foi declarado.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            stmt = f"{op_u} {file_u}_REC"
+            out.append(stmt + ("\n" if block_stack else ".\n"))
+            continue
+
+        m_close = re.match(
+            r"^close\s+([A-Za-z][A-Za-z0-9_-]*)\.?$",
+            s,
+            re.IGNORECASE,
+        )
+        if m_close:
+            raw_file = m_close.group(1)
+            file_u = raw_file.upper()
+            if file_u not in declared_files:
+                print(
+                    f"❌ Erro em {prog_name}.cbl: Arquivo '{raw_file}' não foi declarado.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            closed_files.add(file_u)
+            stmt = f"CLOSE {file_u}"
+            out.append(stmt + ("\n" if block_stack else ".\n"))
+            continue
+
+        # --- 11.7 Entrada de dados moderna: input var | input "prompt" var | var = input("prompt") ---
         m_in_py = re.match(
             r'^([A-Za-z][A-Za-z0-9_-]*)\s*=\s*input\(\s*([\"\'].*?[\"\'])?\s*\)\.?$',
             s,
@@ -452,6 +566,14 @@ def expand_sql_conditionals(lines, prog_name, declared_paragraphs):
             s = s[:-1].rstrip()
 
         out.append(s + "\n")
+
+    for file_u, meta in declared_files.items():
+        if file_u not in opened_files:
+            print(
+                f"❌ Erro em {prog_name}.cbl: O arquivo '{meta['raw_name']}' foi declarado, mas nunca foi aberto com 'open input/output/extend/io {meta['raw_name']}'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     return out
 
@@ -593,6 +715,192 @@ def ensure_trailing_period(lines):
         break
 
 
+def extract_file_blocks(raw_lines, prog_id, hoisted, file_controls):
+    declared_files = {}
+    cleaned_lines = []
+
+    func_started = False
+    func_closed = False
+    in_other_para = False
+
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        s = raw_lines[i].strip()
+
+        if FUNC_SIG_RE.match(s):
+            func_started = True
+            cleaned_lines.append(raw_lines[i])
+            i += 1
+            continue
+
+        if s == ".":
+            if func_started and not func_closed and not in_other_para:
+                func_closed = True
+            elif in_other_para:
+                in_other_para = False
+            cleaned_lines.append(raw_lines[i])
+            i += 1
+            continue
+
+        u = s.upper()
+        if (
+            re.match(r"^[A-Za-z][A-Za-z0-9_-]*\.$", s)
+            and not any(u.startswith(k) for k in AREA_A)
+            and not u.startswith(("END-", "EXIT", "STOP", "GOBACK", "CONTINUE"))
+            and not in_other_para
+        ):
+            block_name = s[:-1]
+            j = i + 1
+            block_body = []
+            found_end = False
+
+            while j < n:
+                sj = raw_lines[j].strip()
+                if sj == ".":
+                    found_end = True
+                    break
+                block_body.append(sj)
+                j += 1
+
+            has_file_decl = any(
+                re.search(r"=\s*file\s*\(", line_txt, re.IGNORECASE)
+                for line_txt in block_body
+                if line_txt and not line_txt.startswith("*")
+            )
+
+            if has_file_decl:
+                if not found_end:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: Feche o bloco de arquivo '{block_name}.' com '.' isolado.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if not block_name[0].islower():
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: O bloco de arquivo '{block_name}.' deve iniciar com letra minúscula.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if not func_closed:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: O bloco de arquivo '{block_name}.' deve ficar abaixo da função '{prog_id}()'.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                file_u = block_name.upper()
+                if file_u in declared_files:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: Arquivo '{block_name}' declarado mais de uma vez.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                conn_info = None
+                fields = []
+
+                for line_txt in block_body:
+                    if not line_txt or line_txt.startswith("*"):
+                        continue
+
+                    if re.search(r"=\s*file\s*\(", line_txt, re.IGNORECASE):
+                        mc = FILE_CONN_RE.match(line_txt)
+                        if not mc:
+                            print(
+                                f"❌ Erro em {prog_id}.cbl: Conexão inválida '{line_txt}'. Use: nome_conn varchar(50) = file(\"caminho/arquivo.dat\")",
+                                file=sys.stderr,
+                            )
+                            sys.exit(1)
+                        if conn_info is not None:
+                            print(
+                                f"❌ Erro em {prog_id}.cbl: O bloco '{block_name}' deve ter apenas uma conexão '= file(...)'.",
+                                file=sys.stderr,
+                            )
+                            sys.exit(1)
+                        conn_info = {
+                            "name": mc.group("name").upper(),
+                            "dtype": mc.group("dtype").lower(),
+                            "size": int(mc.group("size")),
+                            "path": mc.group("path"),
+                        }
+                        continue
+
+                    mf = FILE_FIELD_RE.match(line_txt)
+                    if not mf:
+                        print(
+                            f"❌ Erro em {prog_id}.cbl: Campo inválido '{line_txt}' no arquivo '{block_name}' (não use '= valor' em campos de registro).",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
+
+                    fields.append(
+                        {
+                            "name": mf.group("name").upper(),
+                            "dtype": mf.group("dtype").lower(),
+                            "size": int(mf.group("size")),
+                            "dec": int(mf.group("dec")) if mf.group("dec") else 0,
+                        }
+                    )
+
+                if not fields:
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: O arquivo '{block_name}' precisa declarar ao menos um campo de registro.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+                _, conn_decl = register_and_format_var(
+                    "working",
+                    "01",
+                    conn_info["name"],
+                    conn_info["dtype"],
+                    conn_info["size"],
+                    0,
+                    f'"{conn_info["path"]}"',
+                )
+                hoisted["working"].append(conn_decl + "\n")
+                hoisted["working"].append(f"01 DINO_EOF_{file_u} PIC 9(1) VALUE 0.\n")
+
+                file_controls.append(f"SELECT {file_u} ASSIGN TO {conn_info['name']}\n")
+                file_controls.append("ORGANIZATION IS LINE SEQUENTIAL.\n")
+
+                hoisted["file"].append(f"FD {file_u}.\n")
+                hoisted["file"].append(f"01 {file_u}_REC.\n")
+                for fld in fields:
+                    norm_t = normalize_dtype(fld["dtype"])
+                    dec_suffix = f", {fld['dec']}" if fld["dec"] else ""
+                    VAR_TYPES[fld["name"]] = {
+                        "dtype": norm_t,
+                        "size": fld["size"],
+                        "dec": fld["dec"],
+                        "raw_type": f"{fld['dtype']}({fld['size']}{dec_suffix})",
+                    }
+                    if norm_t == "string":
+                        STRING_VARS.add(fld["name"])
+                    pic = build_pic(norm_t, fld["size"], fld["dec"])
+                    hoisted["file"].append(f"05 {fld['name']} {pic}.\n")
+
+                declared_files[file_u] = {
+                    "raw_name": block_name,
+                    "conn_var": conn_info["name"],
+                    "path": conn_info["path"],
+                    "rec_name": f"{file_u}_REC",
+                }
+
+                i = j + 1
+                continue
+            else:
+                if func_closed:
+                    in_other_para = True
+
+        cleaned_lines.append(raw_lines[i])
+        i += 1
+
+    return cleaned_lines, declared_files
+
+
+
 # --- Pipeline Principal de Transpilação ---
 def main():
     with open(in_path, "r", encoding="utf-8") as f:
@@ -650,7 +958,9 @@ def main():
             )
             sys.exit(1)
 
-    hoisted = {"working": [], "local": [], "link": []}
+    hoisted = {"file": [], "working": [], "local": [], "link": []}
+    file_controls = []
+    raw, declared_files = extract_file_blocks(raw, prog_id, hoisted, file_controls)
     body = []
     div = None
 
@@ -797,6 +1107,14 @@ def main():
         elif u.startswith("PROCEDURE DIVISION"):
             div = "PROC"
 
+        if re.search(r"=\s*file\s*\(", s, re.IGNORECASE):
+                    print(
+                        f"❌ Erro em {prog_id}.cbl: 'file(...)' deve ser declarado dentro de um bloco de arquivo abaixo da função.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+
         # Declaração combinada com input: nome varchar(20) = input("Prompt: ")
         m_var_in = VAR_INPUT_RE.match(s)
         if m_var_in:
@@ -848,7 +1166,8 @@ def main():
     if not is_module and not has_stop_run:
         body.append("STOP RUN.\n")
 
-    body = expand_sql_conditionals(body, prog_id, declared_paragraphs)
+    #body = expand_sql_conditionals(body, prog_id, declared_paragraphs)
+    body = expand_sql_conditionals(body, prog_id, declared_paragraphs, declared_files)
 
     # Blindagem de imutabilidade dentro de módulos (proíbe alterar parâmetros sem 'out')
     if is_module and module_params:
@@ -1024,11 +1343,19 @@ def main():
             )
             body = body[:p_idx] + ["DATA DIVISION.\n"] + body[p_idx:]
 
+        #sections = [
+        #    ("working", "WORKING-STORAGE SECTION."),
+        #    ("local", "LOCAL-STORAGE SECTION."),
+        #    ("link", "LINKAGE SECTION."),
+        #]
+
         sections = [
+            ("file", "FILE SECTION."),
             ("working", "WORKING-STORAGE SECTION."),
             ("local", "LOCAL-STORAGE SECTION."),
             ("link", "LINKAGE SECTION."),
         ]
+
         for key, sec in sections:
             if not hoisted[key]:
                 continue
@@ -1054,6 +1381,26 @@ def main():
                     len(body),
                 )
                 body = body[:p_idx] + [sec + "\n"] + hoisted[key] + body[p_idx:]
+
+
+# 4.5 Injeção automática da ENVIRONMENT DIVISION / FILE-CONTROL
+    if file_controls:
+        target_idx = next(
+            (
+                i
+                for i, l in enumerate(body)
+                if not l.strip().startswith("*")
+                and l.strip().upper().startswith(("DATA DIVISION", "PROCEDURE DIVISION"))
+            ),
+            len(body),
+        )
+        env_block = [
+            "ENVIRONMENT DIVISION.\n",
+            "INPUT-OUTPUT SECTION.\n",
+            "FILE-CONTROL.\n",
+        ] + file_controls
+        body = body[:target_idx] + env_block + body[target_idx:]
+
 
     # 5. Injeção automática da IDENTIFICATION DIVISION
     has_id = any(
