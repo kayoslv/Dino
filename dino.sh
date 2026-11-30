@@ -84,7 +84,8 @@ PARAM_RE = re.compile(
 )
 
 IMPORT_RE = re.compile(r'^import\s+"([^"]+)"\.?$', re.IGNORECASE)
-FUNC_SIG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*\(([^)]*)\)\.$")
+# 1. Nas constantes lá em cima:
+FUNC_SIG_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)\s*\((.*)\)\.$")
 
 STRING_VARS = set()
 VAR_TYPES = {}
@@ -161,7 +162,7 @@ def parse_signature_line(line_str, expected_name):
         return []
 
     params = []
-    for p in raw_params.split(","):
+    for p in re.split(r",\s*(?![^()]*\))", raw_params):
         pm = PARAM_RE.match(p.strip())
         if not pm:
             print(
